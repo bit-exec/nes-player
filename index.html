@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#101114" />
+  <title>NES POCKET</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="./vendor/peerjs.min.js" defer></script>
+</head>
+<body>
+  <div class="console-shell">
+    <!-- Hidden File Inputs (accept relaxed dynamically on Android WebView) -->
+    <input type="file" id="rom-input" accept=".nes,.zip" multiple hidden />
+    <input type="file" id="cht-input" accept=".cht,.txt" hidden />
+
+    <!-- Header (TV / Standalone Mode) -->
+    <header class="console-header">
+      <div class="console-brand">
+        <span id="power-led" class="power-led" title="Console Power"></span>
+        <span class="logo-mark">NES<span>POCKET</span></span>
+        <span class="divider"></span>
+        <span id="game-title" class="game-title">No Cartridge Inserted</span>
+      </div>
+
+      <div class="header-right">
+        <span id="p1-led" class="io-led p1" hidden>P1</span>
+        <span id="p2-led" class="io-led p2" hidden>P2</span>
+        <span id="p3-led" class="io-led p3" hidden>P3</span>
+        <span id="p4-led" class="io-led p4" hidden>P4</span>
+        <button id="btn-join-pad" class="chip-btn" title="Use this device as a wireless controller">Join Pad</button>
+        <button id="btn-keys" class="chip-btn" title="Controls">Keys</button>
+        <button id="btn-fullscreen" class="chip-btn" title="Fullscreen (F)">⛶ Full</button>
+      </div>
+    </header>
+
+    <!-- Status Strip (Phone Controller Mode only) -->
+    <header id="controller-bar" class="controller-bar">
+      <div class="ctrl-left">
+        <span id="ctrl-player-tag" class="player-tag p1">P1</span>
+        <div class="ctrl-meta">
+          <div id="ctrl-status" class="ctrl-status">Connecting...</div>
+          <div id="ctrl-game" class="ctrl-game">Room ----</div>
+        </div>
+      </div>
+      <div class="ctrl-right">
+        <button id="btn-ctrl-aim" class="chip-btn" title="Switch to Zapper Aim Pad" hidden>🎯</button>
+        <button id="btn-ctrl-rewind" class="chip-btn rewind-btn" title="Hold to Rewind">⏪</button>
+        <button id="btn-ctrl-menu" class="chip-btn" title="Switch game (Multicart Menu)">⌂</button>
+        <button id="btn-ctrl-pause" class="chip-btn" title="Pause / Resume">❚❚</button>
+        <button id="btn-ctrl-style" class="chip-btn" title="Controller Skin & Size">🎨</button>
+        <button id="btn-ctrl-fs" class="chip-btn" title="Fullscreen">⛶</button>
+        <button id="btn-exit-pad" class="chip-btn danger">Exit</button>
+      </div>
+    </header>
+
+    <!-- Controller Skin & Size Popover (Phone Controller Mode) -->
+    <div id="pad-style-popover" class="pad-style-popover" hidden>
+      <div class="pop-head">
+        <span id="pad-style-title">Pad Style</span>
+        <button id="btn-close-style" class="chip-btn">Done</button>
+      </div>
+      <div class="skin-grid">
+        <button type="button" class="skin-chip" data-skin="neon">
+          <span class="swatch neon"></span><span>Midnight</span>
+        </button>
+        <button type="button" class="skin-chip" data-skin="nes">
+          <span class="swatch nes"></span><span>Classic NES</span>
+        </button>
+        <button type="button" class="skin-chip" data-skin="famicom">
+          <span class="swatch famicom"></span><span>Famicom</span>
+        </button>
+        <button type="button" class="skin-chip" data-skin="gameboy">
+          <span class="swatch gameboy"></span><span>Game Boy</span>
+        </button>
+      </div>
+      <label class="size-row" for="pad-size-slider">
+        <span>Button Size</span>
+        <strong id="pad-size-val">100%</strong>
+      </label>
+      <input id="pad-size-slider" type="range" min="80" max="125" step="5" value="100" />
+    </div>
+
+    <!-- Game Screen Stage -->
+    <main class="tv-stage">
+      <div class="tv-bezel">
+        <div id="screen-viewport" class="screen-viewport">
+          <div id="library-view" class="library-view">
+            <div class="library-hero">
+              <div class="nes-badge">8-BIT ENTERTAINMENT SYSTEM</div>
+              <h1>Insert a Cartridge</h1>
+              <p>Drop <strong>.nes</strong> files anywhere or add them below. Your games stay saved on this device.</p>
+              <button id="btn-add-roms" class="cta-btn">+ Add .nes Games</button>
+            </div>
+
+            <div id="cartridge-section" class="cartridge-section" hidden>
+              <div class="section-label">YOUR CARTRIDGE SHELF</div>
+              <div id="cartridge-grid" class="cartridge-grid"></div>
+            </div>
+          </div>
+
+          <div id="pause-veil" class="pause-veil" hidden>
+            <div class="pause-card">
+              <div class="pause-title">PAUSED</div>
+              <button id="btn-resume-veil" class="cta-btn">Resume Game</button>
+            </div>
+          </div>
+
+          <div id="crt-overlay" class="crt-overlay" data-mode="scanlines"></div>
+
+          <!-- Zapper Light Gun Crosshair Reticle -->
+          <div id="zapper-reticle" class="zapper-reticle" hidden></div>
+
+          <!-- Floating Controls (Visible in Fullscreen) -->
+          <div id="fs-controls" class="fs-controls">
+            <button id="btn-fs-menu" class="chip-btn" title="Back to Multicart Menu (Shift+R)">⌂ Menu</button>
+            <button id="btn-fs-aspect" class="chip-btn">4:3</button>
+            <button id="btn-fs-crt" class="chip-btn">Lines</button>
+            <button id="btn-fs-exit" class="chip-btn danger">Exit ✕</button>
+          </div>
+        </div>
+
+        <div class="tv-chin">
+          <div class="speaker-grilles" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <span id="status-text" class="chin-label">STANDBY</span>
+          <div class="speaker-grilles" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Console Control Deck -->
+    <nav class="control-deck" aria-label="Console Controls">
+      <div class="deck-group">
+        <button id="btn-library" class="deck-btn" title="Cartridge Shelf / Eject">
+          <span class="ico">⏏</span><span>Games</span>
+        </button>
+        <button id="btn-pause" class="deck-btn" disabled title="Pause / Resume (P)">
+          <span class="ico">❚❚</span><span>Pause</span>
+        </button>
+        <button id="btn-rewind" class="deck-btn rewind-btn" disabled title="Hold to Rewind (Backspace)">
+          <span class="ico">⏪</span><span>Rewind</span>
+        </button>
+        <button id="btn-reset" class="deck-btn" disabled title="Soft Reset">
+          <span class="ico">↺</span><span>Reset</span>
+        </button>
+        <button id="btn-menu" class="deck-btn" disabled title="Power Cycle / Multicart Menu (Shift+R)">
+          <span class="ico">⌂</span><span>Menu</span>
+        </button>
+      </div>
+
+      <div class="deck-group">
+        <button id="btn-saves" class="deck-btn" disabled title="Save Slots (F5/F8)">
+          <span class="ico">▣</span><span>Saves</span>
+        </button>
+        <button id="btn-cheats" class="deck-btn" disabled title="Cheat Codes">
+          <span class="ico">★</span><span>Cheats</span>
+          <em id="cheat-badge" class="badge" hidden>0</em>
+        </button>
+        <button id="btn-mp" class="deck-btn" title="Multiplayer / Phone Controllers (Up to 4P)">
+          <span class="ico">◈</span><span>Players</span>
+          <em id="mp-badge" class="badge green" hidden>0</em>
+        </button>
+      </div>
+
+      <div class="deck-group">
+        <button id="btn-zapper" class="deck-btn" disabled title="Duck Hunt / Zapper Light Gun Mode">
+          <span class="ico">🎯</span><span>Zapper</span>
+        </button>
+        <button id="btn-ff" class="deck-btn" disabled title="Fast Forward">
+          <span class="ico">»</span><span>2x</span>
+        </button>
+        <button id="btn-mute" class="deck-btn" disabled title="Mute Sound (M)">
+          <span class="ico">♪</span><span>Sound</span>
+        </button>
+        <button id="btn-aspect" class="deck-btn" title="Switch 4:3 / Wide Stretch (V)">
+          <span class="ico">↔</span><span id="aspect-label">4:3</span>
+        </button>
+        <button id="btn-crt" class="deck-btn" title="Switch Screen Filter (Pixel / Lines / CRT / GB)">
+          <span class="ico">▤</span><span id="crt-label">Lines</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Multi-Touch 8-Way Handheld Controller + Turbo + Aim Pad -->
+    <section id="touch-controls" class="touch-controls" aria-label="Handheld Controller">
+      <div class="pad-left">
+        <div id="dpad" class="dpad" role="group" aria-label="8-Way D-Pad">
+          <div class="dpad-disc"></div>
+          <div class="dpad-diag ul" data-diag="ul">↖</div>
+          <div class="dpad-diag ur" data-diag="ur">↗</div>
+          <div class="dpad-diag dl" data-diag="dl">↙</div>
+          <div class="dpad-diag dr" data-diag="dr">↘</div>
+          <div class="dpad-arm up" data-dir="up">▲</div>
+          <div class="dpad-arm right" data-dir="right">▶</div>
+          <div class="dpad-arm down" data-dir="down">▼</div>
+          <div class="dpad-arm left" data-dir="left">◀</div>
+          <div class="dpad-center"></div>
+        </div>
+      </div>
+
+      <div class="pad-center">
+        <button type="button" class="pill-btn" data-btn="select">SELECT</button>
+        <button type="button" class="pill-btn" data-btn="start">START</button>
+      </div>
+
+      <div class="pad-right">
+        <div class="right-stack">
+          <div class="turbo-row">
+            <button type="button" class="turbo-btn" data-turbo="b">⚡ B</button>
+            <button type="button" class="turbo-btn" data-turbo="a">⚡ A</button>
+          </div>
+          <div id="ab-zone" class="ab-wells" role="group" aria-label="A and B Buttons">
+            <div class="ab-unit unit-b">
+              <button type="button" class="round-btn" data-ab="b">B</button>
+            </div>
+            <div class="ab-unit unit-a">
+              <button type="button" class="round-btn" data-ab="a">A</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Wireless Zapper Aim Pad (Phone Controller Mode) -->
+      <div id="aim-pad" class="aim-pad" hidden>
+        <div id="aim-surface" class="aim-surface">
+          <div class="aim-hint">Drag to aim • Tap to shoot</div>
+          <div id="aim-dot" class="aim-dot"></div>
+        </div>
+        <div class="aim-bar">
+          <button type="button" id="btn-aim-fire" class="cta-btn small aim-fire-btn">🔥 FIRE</button>
+          <button type="button" id="btn-aim-reload" class="chip-btn">↻ Offscreen</button>
+          <button type="button" id="btn-aim-back" class="chip-btn">🎮 Pad</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Multiplayer / Phone Controller Host Modal -->
+  <div id="mp-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Wireless Controllers (4P Party)</h2>
+        <button id="btn-close-mp" class="chip-btn">Done</button>
+      </div>
+
+      <div class="mp-room-box">
+        <div class="qr-wrap">
+          <canvas id="qr-canvas" width="168" height="168"></canvas>
+          <div id="qr-fallback" class="qr-fallback" hidden>Turn on Hotspot or enter IP below</div>
+        </div>
+
+        <div class="mp-info">
+          <div class="muted">ROOM CODE</div>
+          <div id="room-code-text" class="room-code">----</div>
+          <div id="mp-host-status" class="muted">Starting room...</div>
+
+          <div class="player-slots">
+            <div class="p-slot">
+              <span class="player-tag p1">P1</span>
+              <span id="p1-status" class="slot-label">Keyboard ready</span>
+            </div>
+            <div class="p-slot">
+              <span class="player-tag p2">P2</span>
+              <span id="p2-status" class="slot-label">Waiting...</span>
+            </div>
+            <div class="p-slot">
+              <span class="player-tag p3">P3</span>
+              <span id="p3-status" class="slot-label">Waiting...</span>
+            </div>
+            <div class="p-slot">
+              <span class="player-tag p4">P4</span>
+              <span id="p4-status" class="slot-label">Waiting...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Host Plays as P1 toggle -->
+      <label class="reserve-row" for="chk-reserve-p1">
+        <div>
+          <strong>Host Plays as P1</strong>
+          <div class="muted">This device controls P1; joining phones get P2–P4.</div>
+        </div>
+        <input id="chk-reserve-p1" type="checkbox" />
+      </label>
+
+      <!-- Android Embedded Hotspot Server Info -->
+      <div id="apk-host-row" class="apk-host-row" hidden>
+        <div class="muted">Offline Hotspot Server (zero internet needed):</div>
+        <div class="lan-input-group">
+          <code id="apk-host-url" class="host-url-chip">Starting...</code>
+          <button id="btn-refresh-ip" class="chip-btn">↻ IP</button>
+        </div>
+      </div>
+
+      <div id="lan-url-row" class="lan-url-row" hidden>
+        <label for="lan-url-input" class="muted">
+          Opened via <strong>localhost</strong>. Paste your Wi-Fi/hotspot address so phones can scan the QR:
+        </label>
+        <div class="lan-input-group">
+          <input id="lan-url-input" type="text" placeholder="http://192.168.1.5:8000" />
+          <button id="btn-save-lan" class="chip-btn">Update QR</button>
+        </div>
+      </div>
+
+      <div class="mp-actions">
+        <button id="btn-swap-players" class="chip-btn" disabled>Rotate Players</button>
+        <button id="btn-stop-mp" class="chip-btn danger">Close Room</button>
+      </div>
+
+      <p class="muted" style="text-align:center;">
+        Connect up to 4 phones on the same Wi-Fi or mobile hotspot, then tap <strong>Done</strong>.
+      </p>
+    </div>
+  </div>
+
+  <!-- Join As Phone Controller Modal -->
+  <div id="join-modal" class="modal" hidden>
+    <div class="modal-card compact">
+      <div class="modal-head">
+        <h2>Join as Controller</h2>
+        <button id="btn-close-join" class="chip-btn">Cancel</button>
+      </div>
+      <p class="muted">Connect to the host's Wi-Fi/hotspot and enter the 4-letter Room Code.</p>
+      <div class="join-field">
+        <label for="join-server-input" class="muted">Host server IP/URL (for offline APK / hotspot)</label>
+        <input id="join-server-input" type="text" placeholder="http://192.168.43.1:8000" autocomplete="off" />
+        <div class="preset-url-row">
+          <button type="button" class="url-pill" data-preset-url="http://192.168.43.1:8000">Android Hotspot</button>
+          <button type="button" class="url-pill" data-preset-url="http://192.168.137.1:8000">Windows Hotspot</button>
+        </div>
+      </div>
+      <div class="join-row">
+        <input id="join-code-input" type="text" maxlength="4" placeholder="ABCD" autocomplete="off" autocapitalize="characters" />
+        <button id="btn-confirm-join" class="cta-btn small">Connect</button>
+      </div>
+      <div id="join-hint" class="muted"></div>
+    </div>
+  </div>
+
+  <!-- Save Slots Modal -->
+  <div id="saves-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Save Slots</h2>
+        <button id="btn-close-saves" class="chip-btn">Done</button>
+      </div>
+      <div id="autosave-row" class="autosave-bar" hidden>
+        <div>
+          <strong>Auto-Save</strong>
+          <div id="autosave-time" class="muted"></div>
+        </div>
+        <button id="btn-load-autosave" class="chip-btn">Load Auto-Save</button>
+      </div>
+      <div id="slots-grid" class="slots-grid"></div>
+    </div>
+  </div>
+
+  <!-- Cheats Modal -->
+  <div id="cheats-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Cheat Codes</h2>
+        <button id="btn-close-cheats" class="chip-btn">Done</button>
+      </div>
+
+      <!-- Built-In One-Tap Classic Cheat Pack -->
+      <div class="preset-box">
+        <div class="preset-head">
+          <span class="preset-label">QUICK CHEATS</span>
+          <select id="cheat-preset-game" aria-label="Select classic NES game"></select>
+        </div>
+        <div id="cheat-preset-chips" class="preset-chips"></div>
+      </div>
+
+      <div class="cheat-form">
+        <input id="cheat-desc" type="text" placeholder="Name (e.g. Infinite Lives)" />
+        <input id="cheat-code" type="text" placeholder="Code (e.g. SXIOPO or 0033:09)" />
+        <button id="btn-add-cheat" class="cta-btn small">Add</button>
+      </div>
+
+      <div class="cheat-tools">
+        <button id="btn-import-cht" class="chip-btn">Import .cht File</button>
+        <span class="muted">Auto-saved for this game</span>
+      </div>
+
+      <ul id="cheat-list" class="cheat-list"></ul>
+    </div>
+  </div>
+
+  <!-- Keyboard Controls Help Modal -->
+  <div id="keys-modal" class="modal" hidden>
+    <div class="modal-card compact">
+      <div class="modal-head">
+        <h2>Controls</h2>
+        <button id="btn-close-keys" class="chip-btn">Close</button>
+      </div>
+      <div class="key-table">
+        <div><span>P1 Move</span><kbd>Arrows / WASD</kbd></div>
+        <div><span>P1 B / A (Jump)</span><kbd>Z / X or Space</kbd></div>
+        <div><span>P1 Start / Select</span><kbd>Enter / Shift</kbd></div>
+        <div><span>P2 Move (Keyboard)</span><kbd>I J K L</kbd></div>
+        <div><span>P2 B / A / Start / Select</span><kbd>U / O / Y / H</kbd></div>
+        <div><span>Zapper (Duck Hunt)</span><kbd>🎯 Mouse / Touch</kbd></div>
+        <div><span>Hold to Rewind</span><kbd>Backspace</kbd></div>
+        <div><span>Game Menu (Power Cycle)</span><kbd>Shift + R</kbd></div>
+        <div><span>Fullscreen / 4:3 ↔ Wide</span><kbd>F / V</kbd></div>
+        <div><span>Quick Save / Load (Slot 1)</span><kbd>F5 / F8</kbd></div>
+        <div><span>Pause / Mute</span><kbd>P / M</kbd></div>
+      </div>
+      <p class="muted" style="text-align:center;margin-top:4px;">Up to 4 phones &amp; Bluetooth gamepads (Pad 1 = P1, Pad 2 = P2) work automatically.</p>
+    </div>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay" hidden>
+    <div class="drop-box">Drop <strong>.nes</strong> cartridges to add &amp; play</div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
