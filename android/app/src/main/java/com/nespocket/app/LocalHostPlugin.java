@@ -1,7 +1,11 @@
 package com.nespocket.app;
 
+import android.app.Activity;
 import android.content.res.AssetManager;
 import android.util.Base64;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -32,6 +36,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -43,7 +48,7 @@ public class LocalHostPlugin extends Plugin {
 
     private final Object serverLock = new Object();
     private final Object roomsLock = new Object();
-    private final Map<String, Room> rooms = new HashMap<>();
+    private final Map<String, Room> rooms = new ConcurrentHashMap<>();
 
     private volatile boolean running = false;
     private ServerSocket serverSocket;
@@ -148,6 +153,30 @@ public class LocalHostPlugin extends Plugin {
         call.resolve(buildInfoJson());
     }
 
+    @PluginMethod
+    public void setImmersive(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.resolve();
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            WindowCompat.setDecorFitsSystemWindows(activity.getWindow(), !enabled);
+            WindowInsetsControllerCompat controller =
+                    new WindowInsetsControllerCompat(activity.getWindow(), activity.getWindow().getDecorView());
+            controller.setSystemBarsBehavior(
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            );
+            if (enabled) {
+                controller.hide(WindowInsetsCompat.Type.systemBars());
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars());
+            }
+            call.resolve();
+        });
+    }
+
     @Override
     protected void handleOnDestroy() {
         shutdownServer();
@@ -240,7 +269,15 @@ public class LocalHostPlugin extends Plugin {
                     String name = iface.getName();
                     if (name != null) {
                         String low = name.toLowerCase(Locale.US);
-                        if (low.startsWith("rmnet") || low.startsWith("ccmni") || low.startsWith("tun") || low.startsWith("dummy")) {
+                        if (low.startsWith("rmnet")
+                                || low.startsWith("v4-rmnet")
+                                || low.startsWith("ccmni")
+                                || low.startsWith("tun")
+                                || low.startsWith("ppp")
+                                || low.equals("lo")
+                                || low.startsWith("dummy")
+                                || low.startsWith("clat")
+                                || low.startsWith("ipsec")) {
                             continue;
                         }
                     }
@@ -676,16 +713,23 @@ public class LocalHostPlugin extends Plugin {
 
     private void runHostWs(String code, Endpoint endpoint, InputStream in, Boolean reserveParam) {
         Room room;
+        Endpoint oldHost = null;
         JSONArray players;
         boolean reserveVal;
         synchronized (roomsLock) {
             room = getOrCreateRoom(code);
+            if (room.host != null && room.host != endpoint) {
+                oldHost = room.host;
+            }
             room.host = endpoint;
             if (reserveParam != null) {
                 room.reserveP1 = reserveParam;
             }
             players = sortedPlayersJson(room);
             reserveVal = room.reserveP1;
+        }
+        if (oldHost != null) {
+            closeEndpointQuietly(oldHost);
         }
         wsSendSync(endpoint, players, reserveVal);
 
@@ -752,6 +796,7 @@ public class LocalHostPlugin extends Plugin {
     private void runPadWs(String code, String cid, Endpoint endpoint, InputStream in) {
         Room room;
         PadEntry padEntry;
+        Endpoint oldPadEp = null;
         Endpoint host;
         String title;
         boolean zapper;
@@ -761,6 +806,7 @@ public class LocalHostPlugin extends Plugin {
             Integer slot;
             if (room.pads.containsKey(cid)) {
                 PadEntry old = room.pads.remove(cid);
+                oldPadEp = old.endpoint;
                 slot = old.player;
                 if (room.reserveP1 && slot == 1) {
                     slot = pickFreeSlot(room);
@@ -769,6 +815,9 @@ public class LocalHostPlugin extends Plugin {
                 slot = pickFreeSlot(room);
             }
             if (slot == null) {
+                if (oldPadEp != null) {
+                    closeEndpointQuietly(oldPadEp);
+                }
                 JSONObject full = new JSONObject();
                 try {
                     full.put("t", "full");
@@ -784,6 +833,9 @@ public class LocalHostPlugin extends Plugin {
             zapper = room.zapper;
         }
 
+        if (oldPadEp != null && oldPadEp != endpoint) {
+            closeEndpointQuietly(oldPadEp);
+        }
         wsSendAssign(endpoint, padEntry.player, title, zapper);
         wsSendJoinLeave(host, "join", padEntry.player);
 

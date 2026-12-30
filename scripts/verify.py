@@ -196,6 +196,15 @@ def test_server_protocol():
            and rotated_slots == [2, 3, 4, 1],
            f"sync={rot_sync}, slots={rotated_slots}")
 
+    # 6b) Confirm cmd is strictly P1-only (pad holding P2 sends cmd -> ignored)
+    p2_idx = rotated_slots.index(2)
+    pads[p2_idx][0].push_msg({"t": "cmd", "c": "pause"})
+    time.sleep(0.08)
+    p2_cmd_leaked = host_sock.drain_messages()
+    record("server.py ignores cmd from non-P1 player",
+           not any(m.get("t") == "cmd" for m in p2_cmd_leaked),
+           str(p2_cmd_leaked) if p2_cmd_leaked else "strictly P1-only")
+
     # 7) Rewind auto-release on disconnect + leave notification (using pad that now holds P1)
     p1_idx = rotated_slots.index(1)
     p1_feed, p1_sock, p1_thread, _ = pads[p1_idx]
@@ -337,9 +346,44 @@ def test_java_and_protocol_parity():
     ok_p, msg_p = check_balanced(java_text, "LocalHostPlugin.java")
     ok_m, msg_m = check_balanced(main_text, "MainActivity.java")
     record("LocalHostPlugin.java syntax balance", ok_p and '@CapacitorPlugin(name = "LocalHost")' in java_text, msg_p)
-    record("MainActivity.java syntax balance & plugin/back wiring",
-           ok_m and "registerPlugin(LocalHostPlugin.class)" in main_text and "OnBackPressedCallback" in main_text and "__nesHandleBack" in main_text,
+    main_code = re.sub(r"//.*", "", main_text)
+    reg_idx = main_code.find("registerPlugin(LocalHostPlugin.class);")
+    super_idx = main_code.find("super.onCreate(savedInstanceState);")
+    record("MainActivity.java registerPlugin before super.onCreate & back/immersive",
+           ok_m and 0 <= reg_idx < super_idx and "OnBackPressedCallback" in main_code
+           and "__nesHandleBack" in main_code and "onResume" in main_code,
            msg_m)
+
+    # Hardening assertions for LocalHostPlugin.java
+    ignore_tokens = ["rmnet", "v4-rmnet", "ccmni", "tun", "ppp", "lo", "dummy"]
+    missing_ignores = [tok for tok in ignore_tokens if f'"{tok}"' not in java_text]
+    mime_tokens = [".html", ".css", ".js", ".mjs", ".wasm", ".json", ".png", ".svg"]
+    missing_mimes = [tok for tok in mime_tokens if f'"{tok}"' not in java_text]
+    record("LocalHostPlugin.java thread safety, immersive, readExact & filters",
+           "ConcurrentHashMap" in java_text
+           and "public void setImmersive" in java_text
+           and "readExact(" in java_text
+           and "closeEndpointQuietly(oldHost)" in java_text
+           and "closeEndpointQuietly(oldPadEp)" in java_text
+           and 'decoded.contains("..")' in java_text
+           and not missing_ignores
+           and not missing_mimes,
+           f"ignores_missing={missing_ignores}, mimes_missing={missing_mimes}")
+
+    # Phase 1-3 app.js audit assertions
+    turbo_ok = "}, 50);" in js_text and "}, 36);" not in js_text
+    zapper_ok = "input_libretro_device_p2: useZapper ? 258 : 1" in js_text and "input_libretro_device_p3: useZapper ? 0 : 1" in js_text
+    leak_ok = "function revokeSaveThumbs()" in js_text and "if (id === 'saves-modal') revokeSaveThumbs();" in js_text
+    audio_ok = "class TrackedAudioContext" in js_text and "resumeAllAudioContexts" in js_text
+    profiles = ["standalone-landscape", "standalone-portrait", "controller-landscape", "controller-portrait"]
+    profiles_ok = all(f"'{p}'" in js_text for p in profiles)
+    back_idx = js_text.find("window.__nesHandleBack = function")
+    back_body = js_text[back_idx:back_idx + 400] if back_idx >= 0 else ""
+    back_ok = "if (isEditingControls)" in back_body and back_body.find("if (isEditingControls)") < back_body.find("MODAL_IDS")
+    record("app.js Phase 1-3 fixes (Zapper/Turbo/Audio/Thumbs/Layout Editor)",
+           turbo_ok and zapper_ok and leak_ok and audio_ok and profiles_ok and back_ok
+           and "game-running" in js_text,
+           f"turbo={turbo_ok} zapper={zapper_ok} leak={leak_ok} audio={audio_ok} profiles={profiles_ok} back={back_ok}")
 
     required_server_types = ["sync", "join", "leave", "btn", "releaseAll", "cmd", "aim", "fire", "title", "zapper", "rotate", "swap", "assign", "full", "reserveP1"]
     required_client_types = [t for t in required_server_types if t != "swap"]  # client sends 'rotate'; servers accept 'rotate' & legacy 'swap'
@@ -353,15 +397,20 @@ def test_java_and_protocol_parity():
 
 def test_zero_cdn_and_dom_ids():
     forbidden = ("cdn.jsdelivr.net", "unpkg.com", "fonts.googleapis.com", "cdnjs.cloudflare.com", "esm.sh", "fonts.gstatic.com")
+    lan_re = re.compile(r"^http://(127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:(\d+|\$\{androidHostInfo\.port\}))?(/.*)?$")
+    allowed_dynamic = {"http://${val}", "http://${serverInput}"}
     hits = []
     for fname in ("index.html", "style.css", "app.js"):
         txt = open(os.path.join(ROOT, "www", fname), encoding="utf-8").read()
         for pat in forbidden:
             if pat in txt:
                 hits.append(f"{fname}: {pat}")
-        # Also catch any external https:// URLs
-        for m in re.findall(r"https://[^\s'\"`)]+", txt):
-            hits.append(f"{fname}: {m}")
+        # Catch any https:// URLs or non-LAN http:// URLs
+        for m in re.findall(r"https?://[^\s'\"`)]+", txt):
+            if m in allowed_dynamic:
+                continue
+            if m.startswith("https://") or not lan_re.match(m):
+                hits.append(f"{fname}: {m}")
     record("Zero-CDN audit on www/{index.html,style.css,app.js}", not hits, str(hits) if hits else "0 external URLs")
 
     html = open(os.path.join(ROOT, "www", "index.html"), encoding="utf-8").read()
@@ -396,6 +445,20 @@ def test_vendor_assets():
     qr_code = open(os.path.join(ROOT, "www", "vendor", "qrcode.esm.js"), encoding="utf-8").read()
     qr_code_stripped = re.sub(r"/\*[\s\S]*?\*/", "", qr_code)
     record("qrcode.esm.js uses local dijkstrajs import", "./dijkstrajs.esm.js" in qr_code and "/npm/" not in qr_code_stripped)
+
+    # Exact byte-for-byte sync check between www/ and android/app/src/main/assets/public/
+    rel_files = ["index.html", "style.css", "app.js"] + [f"vendor/{f}" for f in vendor_files]
+    mismatches = []
+    www_root = os.path.join(ROOT, "www")
+    and_root = os.path.join(ROOT, "android", "app", "src", "main", "assets", "public")
+    for rel in rel_files:
+        p1 = os.path.join(www_root, rel)
+        p2 = os.path.join(and_root, rel)
+        if not os.path.isfile(p1) or not os.path.isfile(p2):
+            mismatches.append(f"{rel}:missing")
+        elif open(p1, "rb").read() != open(p2, "rb").read():
+            mismatches.append(f"{rel}:diff")
+    record("Exact asset match (www/ == android/.../public/)", not mismatches, str(mismatches) if mismatches else f"{len(rel_files)}/{len(rel_files)} identical")
 
 
 def test_android_config_icons_and_ci():

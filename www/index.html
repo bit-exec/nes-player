@@ -29,6 +29,7 @@
         <span id="p2-led" class="io-led p2" hidden>P2</span>
         <span id="p3-led" class="io-led p3" hidden>P3</span>
         <span id="p4-led" class="io-led p4" hidden>P4</span>
+        <button id="btn-header-mp" class="chip-btn mobile-only-btn" title="Multiplayer / Phone Controllers">Players</button>
         <button id="btn-join-pad" class="chip-btn" title="Use this device as a wireless controller">Join Pad</button>
         <button id="btn-keys" class="chip-btn" title="Controls">Keys</button>
         <button id="btn-fullscreen" class="chip-btn" title="Fullscreen (F)">⛶ Full</button>
@@ -49,7 +50,7 @@
         <button id="btn-ctrl-rewind" class="chip-btn rewind-btn" title="Hold to Rewind">⏪</button>
         <button id="btn-ctrl-menu" class="chip-btn" title="Switch game (Multicart Menu)">⌂</button>
         <button id="btn-ctrl-pause" class="chip-btn" title="Pause / Resume">❚❚</button>
-        <button id="btn-ctrl-style" class="chip-btn" title="Controller Skin & Size">🎨</button>
+        <button id="btn-ctrl-style" class="chip-btn" title="Skin, Size & Layout">⚙</button>
         <button id="btn-ctrl-fs" class="chip-btn" title="Fullscreen">⛶</button>
         <button id="btn-exit-pad" class="chip-btn danger">Exit</button>
       </div>
@@ -80,6 +81,7 @@
         <strong id="pad-size-val">100%</strong>
       </label>
       <input id="pad-size-slider" type="range" min="80" max="125" step="5" value="100" />
+      <button type="button" id="btn-ctrl-edit-layout" class="cta-btn small">✎ Edit Control Layout</button>
     </div>
 
     <!-- Game Screen Stage -->
@@ -90,7 +92,10 @@
             <div class="library-hero">
               <div class="nes-badge">8-BIT ENTERTAINMENT SYSTEM</div>
               <h1>Insert a Cartridge</h1>
-              <p>Drop <strong>.nes</strong> files anywhere or add them below. Your games stay saved on this device.</p>
+              <p>
+                <span class="desktop-copy">Drop <strong>.nes</strong> files anywhere or add them below. Your games stay saved on this device.</span>
+                <span class="touch-copy">Tap <strong>+ Add .nes Games</strong> to load cartridges saved on this device.</span>
+              </p>
               <button id="btn-add-roms" class="cta-btn">+ Add .nes Games</button>
             </div>
 
@@ -111,6 +116,13 @@
 
           <!-- Zapper Light Gun Crosshair Reticle -->
           <div id="zapper-reticle" class="zapper-reticle" hidden></div>
+
+          <!-- Floating Mobile Landscape In-Game HUD Pill -->
+          <div id="mobile-hud-pill" class="mobile-hud-pill" aria-label="In-Game HUD">
+            <button type="button" id="btn-hud-menu" class="hud-pill-btn" title="Quick Menu">☰</button>
+            <button type="button" id="btn-hud-rewind" class="hud-pill-btn rewind-btn" title="Hold to Rewind">⏪</button>
+            <button type="button" id="btn-hud-fs" class="hud-pill-btn" title="Aspect / Fullscreen">⛶</button>
+          </div>
 
           <!-- Floating Controls (Visible in Fullscreen) -->
           <div id="fs-controls" class="fs-controls">
@@ -136,6 +148,9 @@
     <!-- Console Control Deck -->
     <nav class="control-deck" aria-label="Console Controls">
       <div class="deck-group">
+        <button id="btn-quick-menu" class="deck-btn mobile-only-deck" title="Quick Menu & Edit Controls">
+          <span class="ico">☰</span><span>Menu</span>
+        </button>
         <button id="btn-library" class="deck-btn" title="Cartridge Shelf / Eject">
           <span class="ico">⏏</span><span>Games</span>
         </button>
@@ -186,44 +201,29 @@
       </div>
     </nav>
 
-    <!-- Multi-Touch 8-Way Handheld Controller + Turbo + Aim Pad -->
+    <!-- Multi-Touch 8-Way Handheld Controller + Independent Movable Controls + Aim Pad -->
     <section id="touch-controls" class="touch-controls" aria-label="Handheld Controller">
-      <div class="pad-left">
-        <div id="dpad" class="dpad" role="group" aria-label="8-Way D-Pad">
-          <div class="dpad-disc"></div>
-          <div class="dpad-diag ul" data-diag="ul">↖</div>
-          <div class="dpad-diag ur" data-diag="ur">↗</div>
-          <div class="dpad-diag dl" data-diag="dl">↙</div>
-          <div class="dpad-diag dr" data-diag="dr">↘</div>
-          <div class="dpad-arm up" data-dir="up">▲</div>
-          <div class="dpad-arm right" data-dir="right">▶</div>
-          <div class="dpad-arm down" data-dir="down">▼</div>
-          <div class="dpad-arm left" data-dir="left">◀</div>
-          <div class="dpad-center"></div>
-        </div>
+      <div id="dpad" class="dpad pad-control" data-layout-id="dpad" data-label="D-Pad" role="group" aria-label="8-Way D-Pad">
+        <div class="dpad-disc"></div>
+        <div class="dpad-diag ul" data-diag="ul">↖</div>
+        <div class="dpad-diag ur" data-diag="ur">↗</div>
+        <div class="dpad-diag dl" data-diag="dl">↙</div>
+        <div class="dpad-diag dr" data-diag="dr">↘</div>
+        <div class="dpad-arm up" data-dir="up">▲</div>
+        <div class="dpad-arm right" data-dir="right">▶</div>
+        <div class="dpad-arm down" data-dir="down">▼</div>
+        <div class="dpad-arm left" data-dir="left">◀</div>
+        <div class="dpad-center"></div>
       </div>
 
-      <div class="pad-center">
-        <button type="button" class="pill-btn" data-btn="select">SELECT</button>
-        <button type="button" class="pill-btn" data-btn="start">START</button>
-      </div>
+      <button type="button" class="pill-btn pad-control" data-btn="select" data-layout-id="btn-select" data-label="SELECT">SELECT</button>
+      <button type="button" class="pill-btn pad-control" data-btn="start" data-layout-id="btn-start" data-label="START">START</button>
 
-      <div class="pad-right">
-        <div class="right-stack">
-          <div class="turbo-row">
-            <button type="button" class="turbo-btn" data-turbo="b">⚡ B</button>
-            <button type="button" class="turbo-btn" data-turbo="a">⚡ A</button>
-          </div>
-          <div id="ab-zone" class="ab-wells" role="group" aria-label="A and B Buttons">
-            <div class="ab-unit unit-b">
-              <button type="button" class="round-btn" data-ab="b">B</button>
-            </div>
-            <div class="ab-unit unit-a">
-              <button type="button" class="round-btn" data-ab="a">A</button>
-            </div>
-          </div>
-        </div>
-      </div>
+      <button type="button" class="turbo-btn pad-control" data-turbo="b" data-layout-id="turbo-b" data-label="Turbo B">⚡ B</button>
+      <button type="button" class="turbo-btn pad-control" data-turbo="a" data-layout-id="turbo-a" data-label="Turbo A">⚡ A</button>
+
+      <button type="button" id="ctrl-btn-b" class="round-btn pad-control" data-ab="b" data-layout-id="btn-b" data-label="B Button">B</button>
+      <button type="button" id="ctrl-btn-a" class="round-btn pad-control" data-ab="a" data-layout-id="btn-a" data-label="A Button">A</button>
 
       <!-- Wireless Zapper Aim Pad (Phone Controller Mode) -->
       <div id="aim-pad" class="aim-pad" hidden>
@@ -238,6 +238,88 @@
         </div>
       </div>
     </section>
+  </div>
+
+  <!-- PPSSPP-Style Touch Control Layout Editor Toolbar -->
+  <div id="layout-editor-bar" class="layout-editor-bar" hidden>
+    <div class="ed-row">
+      <div class="ed-modes" role="tablist" aria-label="Editor mode">
+        <button type="button" id="ed-mode-move" class="chip-btn active" data-ed-mode="move">Move</button>
+        <button type="button" id="ed-mode-resize" class="chip-btn" data-ed-mode="resize">Resize</button>
+        <button type="button" id="ed-mode-vis" class="chip-btn" data-ed-mode="visibility">Visibility</button>
+      </div>
+      <div class="ed-actions">
+        <button type="button" id="btn-ed-flip" class="chip-btn" title="Flip Toolbar Top / Bottom">⇅</button>
+        <button type="button" id="btn-ed-snap" class="chip-btn active" title="Snap to 2% Grid">⊞ Snap</button>
+        <button type="button" id="btn-ed-reset" class="chip-btn">Reset</button>
+        <button type="button" id="btn-ed-done" class="cta-btn small">Done</button>
+      </div>
+    </div>
+    <div class="ed-row ed-sliders">
+      <span id="ed-selected-name" class="ed-selected-badge">D-Pad</span>
+      <label class="ed-slider-group" for="ed-size-slider">
+        <span>Size <strong id="ed-size-val">100%</strong></span>
+        <input id="ed-size-slider" type="range" min="60" max="160" step="5" value="100" />
+      </label>
+      <label class="ed-slider-group" for="ed-opacity-slider">
+        <span>Opacity <strong id="ed-opacity-val">100%</strong></span>
+        <input id="ed-opacity-slider" type="range" min="20" max="100" step="5" value="100" />
+      </label>
+    </div>
+  </div>
+
+  <!-- In-Game Quick Menu Drawer -->
+  <div id="quick-menu-modal" class="modal" hidden>
+    <div class="modal-card quick-menu-card">
+      <div class="modal-head">
+        <h2>Quick Menu</h2>
+        <button type="button" id="btn-close-qm" class="chip-btn">Close</button>
+      </div>
+      <div class="quick-menu-grid">
+        <button type="button" id="qm-resume" class="qm-tile primary">
+          <span class="qm-ico">▶</span><span>Resume</span>
+        </button>
+        <button type="button" id="qm-edit-controls" class="qm-tile">
+          <span class="qm-ico">✎</span><span>Edit Controls</span>
+        </button>
+        <button type="button" id="qm-games" class="qm-tile">
+          <span class="qm-ico">⏏</span><span>Games</span>
+        </button>
+        <button type="button" id="qm-menu" class="qm-tile">
+          <span class="qm-ico">⌂</span><span>Multicart</span>
+        </button>
+        <button type="button" id="qm-reset" class="qm-tile">
+          <span class="qm-ico">↺</span><span>Reset</span>
+        </button>
+        <button type="button" id="qm-saves" class="qm-tile">
+          <span class="qm-ico">▣</span><span>Saves</span>
+        </button>
+        <button type="button" id="qm-cheats" class="qm-tile">
+          <span class="qm-ico">★</span><span>Cheats</span>
+        </button>
+        <button type="button" id="qm-players" class="qm-tile">
+          <span class="qm-ico">◈</span><span>Players</span>
+        </button>
+        <button type="button" id="qm-zapper" class="qm-tile">
+          <span class="qm-ico">🎯</span><span>Zapper Gun</span>
+        </button>
+        <button type="button" id="qm-ff" class="qm-tile">
+          <span class="qm-ico">»</span><span>2x Speed</span>
+        </button>
+        <button type="button" id="qm-mute" class="qm-tile">
+          <span class="qm-ico">♪</span><span>Mute</span>
+        </button>
+        <button type="button" id="qm-aspect" class="qm-tile">
+          <span class="qm-ico">↔</span><span id="qm-aspect-label">4:3</span>
+        </button>
+        <button type="button" id="qm-crt" class="qm-tile">
+          <span class="qm-ico">▤</span><span id="qm-crt-label">Lines</span>
+        </button>
+        <button type="button" id="qm-skin" class="qm-tile">
+          <span class="qm-ico">🎨</span><span>Pad Skin</span>
+        </button>
+      </div>
+    </div>
   </div>
 
   <!-- Multiplayer / Phone Controller Host Modal -->

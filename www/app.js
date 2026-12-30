@@ -1,3 +1,29 @@
+// Track created Web Audio contexts so we can resume cleanly after tab/background return
+const trackedAudioContexts = new Set();
+const OrigAudioContext = window.AudioContext || window.webkitAudioContext;
+if (OrigAudioContext) {
+  class TrackedAudioContext extends OrigAudioContext {
+    constructor(...args) {
+      super(...args);
+      trackedAudioContexts.add(this);
+    }
+  }
+  window.AudioContext = TrackedAudioContext;
+  if (window.webkitAudioContext) window.webkitAudioContext = TrackedAudioContext;
+}
+
+function resumeAllAudioContexts() {
+  for (const ctx of [...trackedAudioContexts]) {
+    if (ctx.state === 'closed') {
+      trackedAudioContexts.delete(ctx);
+      continue;
+    }
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+  }
+}
+
 // Offline-first local vendor imports (zero external CDN requests)
 let _nostalgistPromise = null;
 async function getNostalgist() {
@@ -15,6 +41,13 @@ async function loadQrCode() {
 const getLocalHostPlugin = () => window.Capacitor?.Plugins?.LocalHost || null;
 const isNativeAndroid = () =>
   window.Capacitor?.getPlatform?.() === 'android' || Boolean(getLocalHostPlugin());
+
+function syncNativeImmersive(enabled = true) {
+  const plugin = getLocalHostPlugin();
+  if (plugin?.setImmersive) {
+    plugin.setImmersive({ enabled: Boolean(enabled) }).catch(() => {});
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -87,8 +120,13 @@ let isMuted = false;
 let isFastForward = false;
 let isRewinding = false;
 let isZapperMode = false;
+let bootedWithZapper = false;
 let isBooting = false;
 let isAutoSaving = false;
+let lastAutoSaveAt = 0;
+let wasAutoPaused = false;
+let isEditingControls = false;
+let wasPausedBeforeEdit = false;
 let isWide = localStorage.getItem('nes-pocket-wide') === '1';
 let cheats = [];
 let toastTimer = null;
@@ -349,14 +387,35 @@ function broadcastZapperMode() {
   });
 }
 
-function setZapperMode(enabled) {
-  isZapperMode = Boolean(enabled) && Boolean(nostalgist);
+async function setZapperMode(enabled) {
+  if (!nostalgist || isBooting) return;
+  const want = Boolean(enabled);
+
+  if (want) {
+    const p34Connected =
+      wsConnectedPlayers.has(3) ||
+      wsConnectedPlayers.has(4) ||
+      [...hostClients.values()].some((c) => c.player >= 3);
+    if (p34Connected) {
+      showToast('Zapper uses Port 2 — P3/P4 disabled while Zapper is ON');
+    }
+  }
+
+  if (want !== bootedWithZapper && currentGame) {
+    const saved = await nostalgist.saveState().catch(() => null);
+    await launchGame(currentGame, false, { zapper: want, restoreStateBlob: saved?.state || null });
+    return;
+  }
+
+  isZapperMode = want;
   document.body.classList.toggle('zapper-active', isZapperMode);
   $('btn-zapper').classList.toggle('active', isZapperMode);
+  $('qm-zapper')?.classList.toggle('active', isZapperMode);
   $('zapper-reticle').hidden = !isZapperMode;
   if (isZapperMode) positionReticle(0.5, 0.5);
   broadcastZapperMode();
   updateRunningStatusUI();
+  syncQuickMenuUI();
   if (isZapperMode) showToast('Zapper ON — tap screen or use phone Aim Pad');
 }
 
@@ -418,9 +477,11 @@ function autosaveKey(gameId = currentGame?.id) {
   return `${gameId}:autosave`;
 }
 
-async function saveAutoState() {
+async function saveAutoState(force = false) {
   if (!nostalgist || !currentGame || isBooting || isAutoSaving) return;
+  if (!force && Date.now() - lastAutoSaveAt < 1500) return;
   isAutoSaving = true;
+  lastAutoSaveAt = Date.now();
   try {
     const { state, thumbnail } = await nostalgist.saveState();
     await dbPut('saves', { state, thumbnail, updatedAt: Date.now() }, autosaveKey());
@@ -519,13 +580,15 @@ async function renderLibrary() {
 
 // --- Console Running State ---
 function setDeckRunning(running) {
+  const on = Boolean(running);
+  document.body.classList.toggle('game-running', on);
   ['btn-pause', 'btn-rewind', 'btn-reset', 'btn-menu', 'btn-saves', 'btn-cheats', 'btn-zapper', 'btn-ff', 'btn-mute'].forEach(
-    (id) => ($(id).disabled = !running)
+    (id) => ($(id).disabled = !on)
   );
-  $('btn-fs-menu').disabled = !running;
-  $('power-led').className = 'power-led' + (running ? ' on' : '');
-  $('status-text').textContent = running ? 'PLAYING' : 'STANDBY';
-  if (!running) {
+  $('btn-fs-menu').disabled = !on;
+  $('power-led').className = 'power-led' + (on ? ' on' : '');
+  $('status-text').textContent = on ? 'PLAYING' : 'STANDBY';
+  if (!on) {
     $('game-title').textContent = 'No Cartridge Inserted';
     $('cheat-badge').hidden = true;
     $('zapper-reticle').hidden = true;
@@ -536,15 +599,20 @@ function setDeckRunning(running) {
     $('btn-ff').classList.remove('active');
     $('btn-mute').classList.remove('active');
   }
+  applyActiveLayout();
+  syncQuickMenuUI();
 }
 
 async function ejectGame() {
+  if (isEditingControls) closeLayoutEditor();
   setRewinding(false);
   releaseAllPlayers();
   if (nostalgist && currentGame) {
-    await saveAutoState();
+    await saveAutoState(true);
   }
   isZapperMode = false;
+  bootedWithZapper = false;
+  wasAutoPaused = false;
   broadcastZapperMode();
   if (nostalgist) {
     try { await nostalgist.exit({ removeCanvas: true }); } catch {}
@@ -565,9 +633,11 @@ async function ejectGame() {
   await renderLibrary();
 }
 
-async function launchGame(romRecord, loadAutoAfterBoot = false) {
+async function launchGame(romRecord, loadAutoAfterBoot = false, opts = {}) {
   if (isBooting) return;
   isBooting = true;
+  const useZapper = Boolean(opts.zapper);
+  const restoreStateBlob = opts.restoreStateBlob || null;
   setRewinding(false);
   releaseAllPlayers();
   setDeckRunning(false);
@@ -587,13 +657,15 @@ async function launchGame(romRecord, loadAutoAfterBoot = false) {
     $('pause-veil').hidden = true;
     currentGame = romRecord;
     isPaused = false;
+    wasAutoPaused = false;
     isMuted = false;
     isFastForward = false;
     isRewinding = false;
-    isZapperMode = false;
+    isZapperMode = useZapper;
+    bootedWithZapper = useZapper;
     $('game-title').textContent = romRecord.title;
     $('status-text').textContent = 'BOOTING...';
-    showToast(`Booting ${romRecord.title}...`);
+    showToast(useZapper ? `Booting ${romRecord.title} (Zapper)...` : `Booting ${romRecord.title}...`);
 
     const Nostalgist = await getNostalgist();
     const romFile = new File([romRecord.blob], romRecord.fileName);
@@ -615,11 +687,11 @@ async function launchGame(romRecord, loadAutoAfterBoot = false) {
         rewind_granularity: 2,
         rewind_buffer_size: 20,
         input_rewind: 'backspace',
-        // Explicit 4-player RetroPad devices & Gamepad index bindings
+        // Explicit RetroPad devices & Zapper Port-2 guard (restore to 1 when Zapper is OFF)
         input_libretro_device_p1: 1,
-        input_libretro_device_p2: 1,
-        input_libretro_device_p3: 1,
-        input_libretro_device_p4: 1,
+        input_libretro_device_p2: useZapper ? 258 : 1,
+        input_libretro_device_p3: useZapper ? 0 : 1,
+        input_libretro_device_p4: useZapper ? 0 : 1,
         input_player1_joypad_index: 0,
         input_player2_joypad_index: 1,
         input_player3_joypad_index: 2,
@@ -690,15 +762,25 @@ async function launchGame(romRecord, loadAutoAfterBoot = false) {
     nostalgist = await Nostalgist.nes(launchOpts);
 
     setDeckRunning(true);
+    document.body.classList.toggle('zapper-active', useZapper);
+    $('btn-zapper').classList.toggle('active', useZapper);
+    $('zapper-reticle').hidden = !useZapper;
+    if (useZapper) positionReticle(0.5, 0.5);
     loadSavedCheats();
     syncCheatsToCore();
     broadcastHostGameTitle();
     broadcastZapperMode();
+    updateRunningStatusUI();
+    syncQuickMenuUI();
+    syncNativeImmersive(true);
 
-    if (loadAutoAfterBoot) {
+    if (restoreStateBlob) {
+      try { await nostalgist.loadState(restoreStateBlob); } catch {}
+    } else if (loadAutoAfterBoot) {
       await loadAutoState();
     }
 
+    resumeAllAudioContexts();
     navigator.wakeLock?.request('screen').then((l) => (wakeLock = l)).catch(() => {});
     window.focus();
   } catch (err) {
@@ -724,11 +806,14 @@ function setPaused(paused) {
     releaseAllPlayers();
     nostalgist.pause();
   } else {
+    wasAutoPaused = false;
     nostalgist.resume();
+    resumeAllAudioContexts();
   }
   $('pause-veil').hidden = !paused;
   $('btn-pause').classList.toggle('active', paused);
   updateRunningStatusUI();
+  syncQuickMenuUI();
 }
 
 function toggleMute() {
@@ -736,6 +821,7 @@ function toggleMute() {
   isMuted = !isMuted;
   nostalgist.sendCommand('MUTE');
   $('btn-mute').classList.toggle('active', isMuted);
+  syncQuickMenuUI();
   showToast(isMuted ? 'Sound muted' : 'Sound on');
 }
 
@@ -745,6 +831,7 @@ function toggleFastForward() {
   nostalgist.sendCommand('FAST_FORWARD');
   $('btn-ff').classList.toggle('active', isFastForward);
   updateRunningStatusUI();
+  syncQuickMenuUI();
 }
 
 // --- Aspect Ratio (4:3 / Wide) & True Fullscreen ---
@@ -753,7 +840,9 @@ function applyAspectMode() {
   const label = isWide ? 'Wide' : '4:3';
   $('aspect-label').textContent = label;
   $('btn-fs-aspect').textContent = label;
+  $('qm-aspect-label').textContent = label;
   $('btn-aspect').classList.toggle('active', isWide);
+  $('qm-aspect').classList.toggle('active', isWide);
 }
 
 function toggleAspect() {
@@ -775,7 +864,10 @@ function wakeFsControls() {
 function syncFullscreenClass() {
   const active = Boolean(document.fullscreenElement) || document.body.dataset.cssFs === '1';
   document.body.classList.toggle('is-fullscreen', active);
-  if (active) wakeFsControls();
+  if (active) {
+    wakeFsControls();
+    syncNativeImmersive(true);
+  }
 }
 
 async function toggleFullscreen() {
@@ -830,9 +922,13 @@ async function loadFromSlot(slot) {
   showToast(`Loaded Slot ${slot}`);
 }
 
-async function renderSaveSlots() {
+function revokeSaveThumbs() {
   thumbUrls.forEach((u) => URL.revokeObjectURL(u));
   thumbUrls = [];
+}
+
+async function renderSaveSlots() {
+  revokeSaveThumbs();
 
   const auto = currentGame ? await dbGet('saves', autosaveKey()) : null;
   if (auto?.state) {
@@ -1039,24 +1135,25 @@ function loadPadStyle(player) {
   }
 }
 
-function applyPadStyle(player = ctrlPlayerNum) {
+function applyPadStyle(player = isControllerMode ? ctrlPlayerNum : 1) {
   const p = Math.min(MAX_PLAYERS, Math.max(1, Number(player) || 1));
   const { skin, size } = loadPadStyle(p);
   document.body.dataset.padSkin = skin;
   document.documentElement.style.setProperty('--pad-scale', String(size / 100));
   $('pad-size-slider').value = String(size);
   $('pad-size-val').textContent = `${size}%`;
-  $('pad-style-title').textContent = `P${p} Pad Style`;
+  $('pad-style-title').textContent = isControllerMode ? `P${p} Pad Style` : 'Pad Style';
   document.querySelectorAll('.skin-chip').forEach((chip) => {
     chip.classList.toggle('active', chip.dataset.skin === skin);
   });
 }
 
 function savePadStyle(patch) {
-  const current = loadPadStyle(ctrlPlayerNum);
+  const targetPlayer = isControllerMode ? ctrlPlayerNum : 1;
+  const current = loadPadStyle(targetPlayer);
   const next = { ...current, ...patch };
-  localStorage.setItem(padStyleKey(ctrlPlayerNum), JSON.stringify(next));
-  applyPadStyle(ctrlPlayerNum);
+  localStorage.setItem(padStyleKey(targetPlayer), JSON.stringify(next));
+  applyPadStyle(targetPlayer);
 }
 
 // ======================================================
@@ -1475,6 +1572,7 @@ async function enterControllerMode(rawCode, rawServerUrl = '') {
   document.body.classList.add('controller-mode');
   setAimPadOpen(false);
   setCtrlPlayerTheme(1);
+  applyActiveLayout();
   $('ctrl-status').textContent = 'Connecting...';
   $('ctrl-game').textContent = `Room ${code}`;
   $('btn-ctrl-aim').hidden = true;
@@ -1552,10 +1650,11 @@ function exitControllerMode() {
     ctrlPeer = null;
   }
   isControllerMode = false;
+  if (isEditingControls) closeLayoutEditor();
   $('pad-style-popover').hidden = true;
   document.body.classList.remove('controller-mode', 'player-2', 'player-3', 'player-4');
-  delete document.body.dataset.padSkin;
-  document.documentElement.style.setProperty('--pad-scale', '1');
+  applyPadStyle(1);
+  applyActiveLayout();
   wakeLock?.release().catch(() => {});
   wakeLock = null;
   if (location.search.includes('room=')) {
@@ -1627,6 +1726,7 @@ function setupRewindButtons() {
   };
 
   bindHold($('btn-rewind'), () => setRewinding(true), () => setRewinding(false));
+  bindHold($('btn-hud-rewind'), () => setRewinding(true), () => setRewinding(false));
   bindHold($('btn-ctrl-rewind'), () => sendPadCommand('rewind', true), () => sendPadCommand('rewind', false));
 
   stopRewindControls = () => {
@@ -1746,6 +1846,7 @@ function setupTouchControls() {
     });
 
     btn.addEventListener('pointerdown', (e) => {
+      if (isEditingControls) return;
       e.preventDefault();
       safeCapture(btn, e.pointerId);
       if (pointers.size === 0) haptic();
@@ -1759,7 +1860,7 @@ function setupTouchControls() {
     btn.addEventListener('contextmenu', (e) => e.preventDefault());
   });
 
-  // Turbo B & Turbo A (rapid fire while held)
+  // Turbo B & Turbo A (10 Hz / 50ms clean 3-frame pulse at 60fps NES)
   document.querySelectorAll('[data-turbo]').forEach((btn) => {
     const key = btn.dataset.turbo;
     const pointers = new Set();
@@ -1784,7 +1885,7 @@ function setupTouchControls() {
       timer = setInterval(() => {
         pulseOn = !pulseOn;
         emitTouchButton(key, pulseOn);
-      }, 36);
+      }, 50);
     };
 
     cleanups.push(() => {
@@ -1798,6 +1899,7 @@ function setupTouchControls() {
     };
 
     btn.addEventListener('pointerdown', (e) => {
+      if (isEditingControls) return;
       e.preventDefault();
       safeCapture(btn, e.pointerId);
       if (pointers.size === 0) haptic(14);
@@ -1890,12 +1992,14 @@ function setupTouchControls() {
   }
 
   dpad.addEventListener('pointerdown', (e) => {
+    if (isEditingControls) return;
     e.preventDefault();
     safeCapture(dpad, e.pointerId);
     dpadPointers.set(e.pointerId, { dirs: getDirsFromPoint(e), seq: ++seqCounter });
     syncDpad();
   });
   dpad.addEventListener('pointermove', (e) => {
+    if (isEditingControls) return;
     const entry = dpadPointers.get(e.pointerId);
     if (!entry) return;
     e.preventDefault();
@@ -1912,11 +2016,11 @@ function setupTouchControls() {
   dpad.addEventListener('lostpointercapture', endDpad);
   dpad.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  // Multi-Touch Thumb-Roll Zone for B & A
-  const abZone = $('ab-zone');
+  // Independent B & A Multi-Touch Thumb-Roll (live circular hit-testing)
+  const touchSurface = $('touch-controls');
   const abEls = {
-    b: abZone.querySelector('[data-ab="b"]'),
-    a: abZone.querySelector('[data-ab="a"]'),
+    b: $('ctrl-btn-b'),
+    a: $('ctrl-btn-a'),
   };
   const abPointers = new Map();
   let activeAb = new Set();
@@ -1924,7 +2028,10 @@ function setupTouchControls() {
   function getAbFromPoint(e) {
     const hit = new Set();
     for (const key of ['b', 'a']) {
-      const rect = abEls[key].getBoundingClientRect();
+      const el = abEls[key];
+      if (!el || el.classList.contains('layout-hidden')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) continue;
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
       if (Math.hypot(e.clientX - cx, e.clientY - cy) <= rect.width * 0.68) hit.add(key);
@@ -1953,23 +2060,32 @@ function setupTouchControls() {
     activeAb = next;
   }
 
-  abZone.addEventListener('pointerdown', (e) => {
+  for (const key of ['b', 'a']) {
+    const el = abEls[key];
+    el.addEventListener('pointerdown', (e) => {
+      if (isEditingControls) return;
+      e.preventDefault();
+      safeCapture(el, e.pointerId);
+      const hits = getAbFromPoint(e);
+      if (hits.size === 0) hits.add(key);
+      abPointers.set(e.pointerId, hits);
+      syncAb();
+    });
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  touchSurface.addEventListener('pointermove', (e) => {
+    if (isEditingControls || !abPointers.has(e.pointerId)) return;
     e.preventDefault();
-    safeCapture(abZone, e.pointerId);
     abPointers.set(e.pointerId, getAbFromPoint(e));
     syncAb();
   });
-  abZone.addEventListener('pointermove', (e) => {
-    if (!abPointers.has(e.pointerId)) return;
-    e.preventDefault();
-    abPointers.set(e.pointerId, getAbFromPoint(e));
-    syncAb();
-  });
-  const endAb = (e) => { if (abPointers.delete(e.pointerId)) syncAb(); };
-  abZone.addEventListener('pointerup', endAb);
-  abZone.addEventListener('pointercancel', endAb);
-  abZone.addEventListener('lostpointercapture', endAb);
-  abZone.addEventListener('contextmenu', (e) => e.preventDefault());
+  const endAb = (e) => {
+    if (abPointers.delete(e.pointerId)) syncAb();
+  };
+  touchSurface.addEventListener('pointerup', endAb);
+  touchSurface.addEventListener('pointercancel', endAb);
+  touchSurface.addEventListener('lostpointercapture', endAb);
 
   clearTouchInputs = () => {
     dpadPointers.clear();
@@ -1980,20 +2096,353 @@ function setupTouchControls() {
   };
 }
 
+// ======================================================
+// PPSSPP-Style Touch Control Layout Editor (4 Profiles)
+// ======================================================
+const LAYOUT_IDS = ['dpad', 'btn-b', 'btn-a', 'turbo-b', 'turbo-a', 'btn-select', 'btn-start'];
+const DEFAULT_LAYOUTS = {
+  'standalone-landscape': {
+    opacity: 0.72,
+    snap: true,
+    items: {
+      dpad:         { x: 16, y: 68, scale: 1, hidden: false },
+      'btn-b':      { x: 78, y: 76, scale: 1, hidden: false },
+      'btn-a':      { x: 89, y: 60, scale: 1, hidden: false },
+      'turbo-b':    { x: 78, y: 50, scale: 1, hidden: false },
+      'turbo-a':    { x: 89, y: 36, scale: 1, hidden: false },
+      'btn-select': { x: 42, y: 90, scale: 1, hidden: false },
+      'btn-start':  { x: 58, y: 90, scale: 1, hidden: false },
+    },
+  },
+  'standalone-portrait': {
+    opacity: 1,
+    snap: true,
+    items: {
+      dpad:         { x: 24, y: 58, scale: 1, hidden: false },
+      'btn-b':      { x: 70, y: 70, scale: 1, hidden: false },
+      'btn-a':      { x: 87, y: 52, scale: 1, hidden: false },
+      'turbo-b':    { x: 70, y: 34, scale: 1, hidden: false },
+      'turbo-a':    { x: 87, y: 20, scale: 1, hidden: false },
+      'btn-select': { x: 37, y: 14, scale: 1, hidden: false },
+      'btn-start':  { x: 63, y: 14, scale: 1, hidden: false },
+    },
+  },
+  'controller-landscape': {
+    opacity: 1,
+    snap: true,
+    items: {
+      dpad:         { x: 18, y: 56, scale: 1, hidden: false },
+      'btn-b':      { x: 74, y: 68, scale: 1, hidden: false },
+      'btn-a':      { x: 87, y: 48, scale: 1, hidden: false },
+      'turbo-b':    { x: 74, y: 26, scale: 1, hidden: false },
+      'turbo-a':    { x: 87, y: 16, scale: 1, hidden: false },
+      'btn-select': { x: 42, y: 84, scale: 1, hidden: false },
+      'btn-start':  { x: 58, y: 84, scale: 1, hidden: false },
+    },
+  },
+  'controller-portrait': {
+    opacity: 1,
+    snap: true,
+    items: {
+      dpad:         { x: 26, y: 62, scale: 1, hidden: false },
+      'btn-b':      { x: 68, y: 70, scale: 1, hidden: false },
+      'btn-a':      { x: 85, y: 52, scale: 1, hidden: false },
+      'turbo-b':    { x: 68, y: 34, scale: 1, hidden: false },
+      'turbo-a':    { x: 85, y: 20, scale: 1, hidden: false },
+      'btn-select': { x: 36, y: 14, scale: 1, hidden: false },
+      'btn-start':  { x: 64, y: 14, scale: 1, hidden: false },
+    },
+  },
+};
+
+let editorMode = 'move';
+let editorSelectedId = 'dpad';
+let activeLayoutData = null;
+
+function getCurrentLayoutProfile() {
+  const mode = isControllerMode ? 'controller' : 'standalone';
+  const orient = window.innerWidth >= window.innerHeight ? 'landscape' : 'portrait';
+  return `${mode}-${orient}`;
+}
+
+function layoutStorageKey(profile) {
+  return `nes-pocket-layout:${profile}`;
+}
+
+function cloneDefaultLayout(profile) {
+  const base = DEFAULT_LAYOUTS[profile] || DEFAULT_LAYOUTS['standalone-landscape'];
+  const items = {};
+  for (const id of LAYOUT_IDS) {
+    items[id] = { ...base.items[id] };
+  }
+  return { opacity: base.opacity, snap: base.snap, items };
+}
+
+function loadLayoutProfile(profile = getCurrentLayoutProfile()) {
+  const def = cloneDefaultLayout(profile);
+  try {
+    const raw = JSON.parse(localStorage.getItem(layoutStorageKey(profile)) || 'null');
+    if (!raw || typeof raw !== 'object') return def;
+    const opacity = Math.min(1, Math.max(0.2, Number(raw.opacity) || def.opacity));
+    const snap = typeof raw.snap === 'boolean' ? raw.snap : def.snap;
+    const items = {};
+    for (const id of LAYOUT_IDS) {
+      const saved = raw.items?.[id] || {};
+      items[id] = {
+        x: Math.min(98, Math.max(2, Number.isFinite(Number(saved.x)) ? Number(saved.x) : def.items[id].x)),
+        y: Math.min(98, Math.max(2, Number.isFinite(Number(saved.y)) ? Number(saved.y) : def.items[id].y)),
+        scale: Math.min(1.6, Math.max(0.6, Number(saved.scale) || def.items[id].scale)),
+        hidden: Boolean(saved.hidden),
+      };
+    }
+    return { opacity, snap, items };
+  } catch {
+    return def;
+  }
+}
+
+function saveLayoutProfile(profile, data) {
+  localStorage.setItem(layoutStorageKey(profile), JSON.stringify(data));
+}
+
+function applyActiveLayout() {
+  const profile = getCurrentLayoutProfile();
+  activeLayoutData = loadLayoutProfile(profile);
+  document.documentElement.style.setProperty('--pad-opacity', String(activeLayoutData.opacity));
+  document.querySelectorAll('.pad-control').forEach((el) => {
+    const id = el.dataset.layoutId;
+    const cfg = activeLayoutData.items[id];
+    if (!cfg) return;
+    el.style.setProperty('--cx', String(cfg.x));
+    el.style.setProperty('--cy', String(cfg.y));
+    el.style.setProperty('--ctrl-scale', String(cfg.scale));
+    el.classList.toggle('layout-hidden', Boolean(cfg.hidden));
+  });
+  if (isEditingControls) syncEditorToolbar();
+}
+
+function syncEditorToolbar() {
+  if (!activeLayoutData) return;
+  document.querySelectorAll('[data-ed-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.edMode === editorMode);
+  });
+  const el = document.querySelector(`.pad-control[data-layout-id="${editorSelectedId}"]`);
+  const item = activeLayoutData.items[editorSelectedId] || { scale: 1, hidden: false };
+  $('ed-selected-name').textContent = (el?.dataset.label || editorSelectedId) + (item.hidden ? ' (Hidden)' : '');
+  const sizePct = Math.round(item.scale * 100);
+  $('ed-size-slider').value = String(sizePct);
+  $('ed-size-val').textContent = `${sizePct}%`;
+  const opPct = Math.round(activeLayoutData.opacity * 100);
+  $('ed-opacity-slider').value = String(opPct);
+  $('ed-opacity-val').textContent = `${opPct}%`;
+  $('btn-ed-snap').classList.toggle('active', Boolean(activeLayoutData.snap));
+  document.querySelectorAll('.pad-control').forEach((c) => {
+    c.classList.toggle('ed-selected', c.dataset.layoutId === editorSelectedId);
+  });
+}
+
+function getSafeInsetsPx() {
+  const cs = getComputedStyle(document.documentElement);
+  return {
+    top: parseFloat(cs.getPropertyValue('--sat')) || 0,
+    right: parseFloat(cs.getPropertyValue('--sar')) || 0,
+    bottom: parseFloat(cs.getPropertyValue('--sab')) || 0,
+    left: parseFloat(cs.getPropertyValue('--sal')) || 0,
+  };
+}
+
+function openLayoutEditor() {
+  if (isEditingControls) return;
+  clearTouchInputs();
+  stopRewindControls();
+  $('pad-style-popover').hidden = true;
+  MODAL_IDS.forEach((id) => ($(id).hidden = true));
+  wasPausedBeforeEdit = isPaused;
+  if (nostalgist && !isPaused) setPaused(true);
+
+  isEditingControls = true;
+  editorMode = 'move';
+  editorSelectedId = 'dpad';
+  document.body.classList.add('editing-controls');
+  $('layout-editor-bar').hidden = false;
+  applyActiveLayout();
+  syncEditorToolbar();
+}
+
+function closeLayoutEditor() {
+  if (!isEditingControls) return;
+  const profile = getCurrentLayoutProfile();
+  if (activeLayoutData) saveLayoutProfile(profile, activeLayoutData);
+  isEditingControls = false;
+  document.body.classList.remove('editing-controls');
+  $('layout-editor-bar').hidden = true;
+  document.querySelectorAll('.pad-control.ed-selected').forEach((c) => c.classList.remove('ed-selected'));
+  if (nostalgist && !wasPausedBeforeEdit) setPaused(false);
+  showToast('Control layout saved');
+}
+
+function setupLayoutEditor() {
+  const surface = $('touch-controls');
+  let drag = null;
+
+  document.querySelectorAll('.pad-control').forEach((el) => {
+    el.addEventListener('pointerdown', (e) => {
+      if (!isEditingControls) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const id = el.dataset.layoutId;
+      editorSelectedId = id;
+      const item = activeLayoutData.items[id];
+      if (!item) return;
+
+      if (editorMode === 'visibility') {
+        item.hidden = !item.hidden;
+        el.classList.toggle('layout-hidden', item.hidden);
+        saveLayoutProfile(getCurrentLayoutProfile(), activeLayoutData);
+        syncEditorToolbar();
+        haptic(10);
+        return;
+      }
+
+      safeCapture(el, e.pointerId);
+      const sRect = surface.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      drag = {
+        pointerId: e.pointerId,
+        id,
+        el,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: item.x,
+        origY: item.y,
+        origScale: item.scale,
+        sRect,
+        halfW: eRect.width / 2,
+        halfH: eRect.height / 2,
+      };
+      syncEditorToolbar();
+    });
+
+    el.addEventListener('pointermove', (e) => {
+      if (!isEditingControls || !drag || drag.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const item = activeLayoutData.items[drag.id];
+      if (!item) return;
+
+      if (editorMode === 'move') {
+        const w = Math.max(1, drag.sRect.width);
+        const h = Math.max(1, drag.sRect.height);
+        let nx = drag.origX + ((e.clientX - drag.startX) / w) * 100;
+        let ny = drag.origY + ((e.clientY - drag.startY) / h) * 100;
+        if (activeLayoutData.snap) {
+          nx = Math.round(nx / 2) * 2;
+          ny = Math.round(ny / 2) * 2;
+        }
+        const ins = getSafeInsetsPx();
+        const minX = ((ins.left + Math.min(drag.halfW, w * 0.28)) / w) * 100;
+        const maxX = 100 - ((ins.right + Math.min(drag.halfW, w * 0.28)) / w) * 100;
+        const minY = ((Math.min(drag.halfH, h * 0.28)) / h) * 100;
+        const maxY = 100 - ((ins.bottom + Math.min(drag.halfH, h * 0.28)) / h) * 100;
+        item.x = Math.min(Math.max(minX, maxX), Math.max(minX, nx));
+        item.y = Math.min(Math.max(minY, maxY), Math.max(minY, ny));
+        drag.el.style.setProperty('--cx', String(item.x));
+        drag.el.style.setProperty('--cy', String(item.y));
+      } else if (editorMode === 'resize') {
+        const delta = (drag.startY - e.clientY) / 140;
+        item.scale = Math.min(1.6, Math.max(0.6, Math.round((drag.origScale + delta) * 20) / 20));
+        drag.el.style.setProperty('--ctrl-scale', String(item.scale));
+        syncEditorToolbar();
+      }
+    });
+
+    const endDrag = (e) => {
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      saveLayoutProfile(getCurrentLayoutProfile(), activeLayoutData);
+      drag = null;
+    };
+    el.addEventListener('pointerup', endDrag);
+    el.addEventListener('pointercancel', endDrag);
+    el.addEventListener('lostpointercapture', endDrag);
+  });
+
+  document.querySelectorAll('[data-ed-mode]').forEach((btn) => {
+    btn.onclick = () => {
+      editorMode = btn.dataset.edMode;
+      syncEditorToolbar();
+    };
+  });
+  $('ed-size-slider').oninput = (e) => {
+    const item = activeLayoutData?.items[editorSelectedId];
+    if (!item) return;
+    item.scale = Number(e.target.value) / 100;
+    const el = document.querySelector(`.pad-control[data-layout-id="${editorSelectedId}"]`);
+    el?.style.setProperty('--ctrl-scale', String(item.scale));
+    $('ed-size-val').textContent = `${e.target.value}%`;
+    saveLayoutProfile(getCurrentLayoutProfile(), activeLayoutData);
+  };
+  $('ed-opacity-slider').oninput = (e) => {
+    if (!activeLayoutData) return;
+    activeLayoutData.opacity = Number(e.target.value) / 100;
+    document.documentElement.style.setProperty('--pad-opacity', String(activeLayoutData.opacity));
+    $('ed-opacity-val').textContent = `${e.target.value}%`;
+    saveLayoutProfile(getCurrentLayoutProfile(), activeLayoutData);
+  };
+  $('btn-ed-snap').onclick = () => {
+    if (!activeLayoutData) return;
+    activeLayoutData.snap = !activeLayoutData.snap;
+    saveLayoutProfile(getCurrentLayoutProfile(), activeLayoutData);
+    syncEditorToolbar();
+  };
+  $('btn-ed-flip').onclick = () => {
+    $('layout-editor-bar').classList.toggle('pos-bottom');
+  };
+  $('btn-ed-reset').onclick = () => {
+    const profile = getCurrentLayoutProfile();
+    activeLayoutData = cloneDefaultLayout(profile);
+    saveLayoutProfile(profile, activeLayoutData);
+    applyActiveLayout();
+    showToast('Reset layout to defaults');
+  };
+  $('btn-ed-done').onclick = closeLayoutEditor;
+
+  window.addEventListener('resize', applyActiveLayout);
+  window.addEventListener('orientationchange', applyActiveLayout);
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     clearTouchInputs();
     stopRewindControls();
-    if (nostalgist && currentGame) saveAutoState();
+    releaseAllPlayers();
+    if (nostalgist && currentGame) {
+      if (!isPaused) {
+        wasAutoPaused = true;
+        setPaused(true);
+      }
+      saveAutoState(false);
+    }
+  } else {
+    resumeAllAudioContexts();
   }
 });
 window.addEventListener('pagehide', () => {
-  if (nostalgist && currentGame) saveAutoState();
+  clearTouchInputs();
+  stopRewindControls();
+  releaseAllPlayers();
+  if (nostalgist && currentGame) saveAutoState(false);
 });
 window.addEventListener('blur', () => {
   clearTouchInputs();
   stopRewindControls();
+  releaseAllPlayers();
 });
+window.addEventListener('pointerdown', () => {
+  if (nostalgist && !isPaused) resumeAllAudioContexts();
+}, { passive: true });
+window.addEventListener('keydown', () => {
+  if (nostalgist && !isPaused) resumeAllAudioContexts();
+}, { passive: true });
 
 // Bluetooth / USB Gamepad detection notification (supports 1-device 2P+)
 window.addEventListener('gamepadconnected', (e) => {
@@ -2002,13 +2451,29 @@ window.addEventListener('gamepadconnected', (e) => {
 });
 
 // --- Modal & UI Wiring ---
-const MODAL_IDS = ['saves-modal', 'cheats-modal', 'keys-modal', 'mp-modal', 'join-modal'];
+const MODAL_IDS = ['quick-menu-modal', 'saves-modal', 'cheats-modal', 'keys-modal', 'mp-modal', 'join-modal'];
 function anyModalClosed() {
-  return MODAL_IDS.every((id) => $(id).hidden);
+  return !isEditingControls && MODAL_IDS.every((id) => $(id).hidden);
+}
+
+function syncQuickMenuUI() {
+  const running = Boolean(nostalgist);
+  ['qm-resume', 'qm-menu', 'qm-reset', 'qm-saves', 'qm-cheats', 'qm-zapper', 'qm-ff', 'qm-mute'].forEach((id) => {
+    const el = $(id);
+    if (el) el.disabled = !running;
+  });
+  $('qm-zapper')?.classList.toggle('active', isZapperMode);
+  $('qm-ff')?.classList.toggle('active', isFastForward);
+  $('qm-mute')?.classList.toggle('active', isMuted);
+  $('qm-aspect')?.classList.toggle('active', isWide);
+  const crtLabel = CRT_LABELS[CRT_MODES[crtIndex]];
+  if ($('qm-crt-label')) $('qm-crt-label').textContent = crtLabel;
+  if ($('qm-aspect-label')) $('qm-aspect-label').textContent = isWide ? 'Wide' : '4:3';
 }
 
 function openModal(id) {
   stopRewindControls();
+  if (id === 'quick-menu-modal') syncQuickMenuUI();
   if (nostalgist && !isPaused) {
     releaseAllPlayers();
     nostalgist.pause();
@@ -2018,12 +2483,20 @@ function openModal(id) {
 
 function closeModal(id) {
   $(id).hidden = true;
-  if (nostalgist && !isPaused && anyModalClosed()) nostalgist.resume();
+  if (id === 'saves-modal') revokeSaveThumbs();
+  if (nostalgist && !isPaused && anyModalClosed()) {
+    nostalgist.resume();
+    resumeAllAudioContexts();
+  }
   window.focus();
 }
 
 // Android hardware back button handler (called from MainActivity.java)
 window.__nesHandleBack = function () {
+  if (isEditingControls) {
+    closeLayoutEditor();
+    return true;
+  }
   if (!$('pad-style-popover').hidden) {
     $('pad-style-popover').hidden = true;
     return true;
@@ -2099,6 +2572,7 @@ function applyCrtMode() {
   document.body.dataset.screenMode = mode;
   $('crt-label').textContent = label;
   $('btn-fs-crt').textContent = label;
+  if ($('qm-crt-label')) $('qm-crt-label').textContent = label;
   $('btn-crt').classList.toggle('active', mode !== 'off');
   localStorage.setItem('nes-pocket-crt', mode);
 }
@@ -2123,9 +2597,10 @@ $('btn-ctrl-pause').onclick = () => sendPadCommand('pause');
 
 // Controller Skin & Size Popover
 $('btn-ctrl-style').onclick = () => {
-  applyPadStyle(ctrlPlayerNum);
+  applyPadStyle(isControllerMode ? ctrlPlayerNum : 1);
   $('pad-style-popover').hidden = !$('pad-style-popover').hidden;
 };
+$('btn-ctrl-edit-layout').onclick = () => openLayoutEditor();
 $('btn-close-style').onclick = () => {
   $('pad-style-popover').hidden = true;
 };
@@ -2134,6 +2609,78 @@ document.querySelectorAll('.skin-chip').forEach((chip) => {
 });
 $('pad-size-slider').oninput = (e) => {
   savePadStyle({ size: Number(e.target.value) });
+};
+
+// Mobile Quick Menu & Floating HUD Pill
+const openQuickMenu = () => openModal('quick-menu-modal');
+const openMpModal = () => {
+  $('lan-url-input').value = localStorage.getItem('nes-pocket-lan-url') || '';
+  $('chk-reserve-p1').checked = reserveP1;
+  openModal('mp-modal');
+  startHostRoom();
+};
+
+$('btn-hud-menu').onclick = openQuickMenu;
+$('btn-quick-menu').onclick = openQuickMenu;
+$('btn-hud-fs').onclick = () => {
+  if (isNativeAndroid()) {
+    toggleAspect();
+    syncNativeImmersive(true);
+  } else {
+    toggleFullscreen();
+  }
+};
+$('btn-close-qm').onclick = () => closeModal('quick-menu-modal');
+$('qm-resume').onclick = () => {
+  closeModal('quick-menu-modal');
+  if (isPaused) setPaused(false);
+};
+$('qm-edit-controls').onclick = () => {
+  $('quick-menu-modal').hidden = true;
+  openLayoutEditor();
+};
+$('qm-games').onclick = () => {
+  $('quick-menu-modal').hidden = true;
+  ejectGame();
+};
+$('qm-menu').onclick = () => {
+  closeModal('quick-menu-modal');
+  powerCycleGame();
+};
+$('qm-reset').onclick = () => {
+  closeModal('quick-menu-modal');
+  if (!nostalgist) return;
+  setRewinding(false);
+  nostalgist.restart();
+  if (isPaused) setPaused(false);
+  showToast('Console reset');
+};
+$('qm-saves').onclick = async () => {
+  $('quick-menu-modal').hidden = true;
+  openModal('saves-modal');
+  await renderSaveSlots();
+};
+$('qm-cheats').onclick = () => {
+  $('quick-menu-modal').hidden = true;
+  renderCheatPresetSelect();
+  openModal('cheats-modal');
+};
+$('qm-players').onclick = () => {
+  $('quick-menu-modal').hidden = true;
+  openMpModal();
+};
+$('qm-zapper').onclick = () => {
+  closeModal('quick-menu-modal');
+  setZapperMode(!isZapperMode);
+};
+$('qm-ff').onclick = () => toggleFastForward();
+$('qm-mute').onclick = () => toggleMute();
+$('qm-aspect').onclick = () => toggleAspect();
+$('qm-crt').onclick = () => cycleCrtMode();
+$('qm-skin').onclick = () => {
+  closeModal('quick-menu-modal');
+  applyPadStyle(1);
+  $('pad-style-popover').hidden = false;
 };
 
 $('btn-saves').onclick = async () => { openModal('saves-modal'); await renderSaveSlots(); };
@@ -2148,12 +2695,8 @@ $('cheat-preset-game').onchange = renderCheatPresetChips;
 $('btn-keys').onclick = () => openModal('keys-modal');
 $('btn-close-keys').onclick = () => closeModal('keys-modal');
 
-$('btn-mp').onclick = () => {
-  $('lan-url-input').value = localStorage.getItem('nes-pocket-lan-url') || '';
-  $('chk-reserve-p1').checked = reserveP1;
-  openModal('mp-modal');
-  startHostRoom();
-};
+$('btn-mp').onclick = openMpModal;
+$('btn-header-mp').onclick = openMpModal;
 $('chk-reserve-p1').onchange = (e) => setReserveP1(e.target.checked);
 $('btn-refresh-ip').onclick = async () => {
   const localHost = getLocalHostPlugin();
@@ -2289,10 +2832,14 @@ window.addEventListener('keyup', (e) => {
 });
 
 // Boot
+applyPadStyle(1);
+applyActiveLayout();
 setupTouchControls();
+setupLayoutEditor();
 setupRewindButtons();
 setupZapperAimPad();
 renderLibrary();
+if (isNativeAndroid()) syncNativeImmersive(true);
 
 const urlRoom = new URLSearchParams(location.search).get('room');
 if (urlRoom) {
